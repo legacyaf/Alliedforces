@@ -5,20 +5,25 @@
 // The AF LeaderBoard game servers pay AFTokens to the website account whose
 // profiles.steam_id matches the player, so this ID must not be typed in by hand.
 //
-//   POST /steam-link/start   (Authorization: Bearer <the user's Supabase token>)
+//   POST /steam-link/start    (Authorization: Bearer <the user's Supabase token>)
 //        -> { url }  the Steam sign-in page to send the browser to
-//   GET  /steam-link/return  Steam sends the browser back here; the function
-//        checks the answer with Steam, saves the Steam ID, and sends the
-//        browser to the website: <SITE_URL>?steam=<result>#account
+//   GET  /steam-link/return   Steam sends the browser back here; the function
+//        checks the answer with Steam and remembers the Steam ID against the
+//        one-time code, then sends the browser to <SITE_URL>?steam_code=<code>#account
+//        (or ?steam=<problem>#account).
+//   POST /steam-link/confirm  (Authorization: Bearer ..., body { code })
+//        the signed-in site confirms; the ID is saved only if the token's user
+//        is the user who started this sign-in. This stops someone sending their
+//        own sign-in link to another player to capture that player's Steam ID.
 //
 // "Verify JWT" must be OFF because Steam's redirect carries no Supabase token.
-// /start checks the user's token itself; /return trusts only a one-time code
-// that /start stored for that user, plus Steam's own confirmation.
+// /start and /confirm check the user's token themselves.
 //
 // Setup (in this order):
 //   1. Run supabase/migrations/20261215_steam_link.sql.
 //   2. Deploy this function as "steam-link", Verify JWT OFF.
-//   3. Optional secret SITE_URL (default below). Must be the exact page address.
+//   3. Set the secret SITE_URL to the site's exact address, e.g.
+//      https://legacyaf.github.io/Alliedforces/ (case matters; default below).
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -66,11 +71,17 @@ function newNonce(): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-async function start(req: Request): Promise<Response> {
+async function signedInUser(req: Request): Promise<string | null> {
   const token = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!token) return json(req, { ok: false, error: "not_signed_in" }, 401);
+  if (!token) return null;
   const { data, error } = await sb.auth.getUser(token);
-  if (error || !data.user) return json(req, { ok: false, error: "not_signed_in" }, 401);
+  return error || !data.user ? null : data.user.id;
+}
+
+async function start(req: Request): Promise<Response> {
+  const uid = await signedInUser(req);
+  if (!uid) return json(req, { ok: false, error: "not_signed_in" }, 401);
+  const data = { user: { id: uid } };
 
   await sb.rpc("steam_link_cleanup");
   // one sign-in at a time per user
@@ -101,26 +112,25 @@ async function finish(req: Request): Promise<Response> {
   const nonce = q.get("nonce") || "";
   if (!NONCE.test(nonce)) return backToSite("expired");
 
-  // The one-time code is used up whatever happens next.
-  const { data: rows, error: nErr } = await sb
+  const { data: row, error: nErr } = await sb
     .from("steam_link_nonces")
-    .delete()
+    .select("user_id, steam_id, expires_at")
     .eq("nonce", nonce)
-    .select("user_id, expires_at");
+    .maybeSingle();
   if (nErr) {
     console.error("nonce lookup failed", nErr.message);
     return backToSite("error");
   }
-  const row = rows?.[0];
-  if (!row || new Date(row.expires_at).getTime() < Date.now()) return backToSite("expired");
+  if (!row || row.steam_id || new Date(row.expires_at).getTime() < Date.now()) return backToSite("expired");
+  const drop = () => sb.from("steam_link_nonces").delete().eq("nonce", nonce);
 
-  if (q.get("openid.mode") === "cancel") return backToSite("cancelled");
-  if (q.get("openid.mode") !== "id_res") return backToSite("error");
-  if (q.get("openid.op_endpoint") !== STEAM_LOGIN) return backToSite("error");
-  if (q.get("openid.return_to") !== returnUrl(nonce)) return backToSite("error");
+  if (q.get("openid.mode") === "cancel") { await drop(); return backToSite("cancelled"); }
+  if (q.get("openid.mode") !== "id_res") { await drop(); return backToSite("error"); }
+  if (q.get("openid.op_endpoint") !== STEAM_LOGIN) { await drop(); return backToSite("error"); }
+  if (q.get("openid.return_to") !== returnUrl(nonce)) { await drop(); return backToSite("error"); }
   const claimed = q.get("openid.claimed_id") || "";
   const m = CLAIMED_ID.exec(claimed);
-  if (!m || q.get("openid.identity") !== claimed) return backToSite("error");
+  if (!m || q.get("openid.identity") !== claimed) { await drop(); return backToSite("error"); }
   const steamId = m[1];
 
   // Ask Steam to confirm the answer really came from Steam.
@@ -139,9 +149,50 @@ async function finish(req: Request): Promise<Response> {
     valid = r.ok && /^is_valid\s*:\s*true\s*$/m.test(text);
   } catch (e) {
     console.error("steam check failed", String(e));
+    await drop();
     return backToSite("steam_unreachable");
   }
-  if (!valid) return backToSite("error");
+  if (!valid) { await drop(); return backToSite("error"); }
+
+  // Remember the confirmed Steam ID; only one Steam answer per code. The site
+  // must now confirm it from the signed-in account within 10 minutes.
+  const { data: marked, error: mErr } = await sb
+    .from("steam_link_nonces")
+    .update({ steam_id: steamId, expires_at: new Date(Date.now() + 10 * 60_000).toISOString() })
+    .eq("nonce", nonce)
+    .is("steam_id", null)
+    .select("nonce");
+  if (mErr || !marked?.length) return backToSite(mErr ? "error" : "expired");
+  return new Response(null, {
+    status: 303,
+    headers: { Location: `${SITE_URL}?steam_code=${encodeURIComponent(nonce)}#account`, "Cache-Control": "no-store" },
+  });
+}
+
+async function confirm(req: Request): Promise<Response> {
+  const uid = await signedInUser(req);
+  if (!uid) return json(req, { ok: false, result: "not_signed_in" }, 401);
+  const body = await req.json().catch(() => ({}));
+  const code = typeof body?.code === "string" ? body.code : "";
+  if (!NONCE.test(code)) return json(req, { ok: false, result: "expired" });
+
+  // Used up here, whatever happens next.
+  const { data: rows, error: nErr } = await sb
+    .from("steam_link_nonces")
+    .delete()
+    .eq("nonce", code)
+    .select("user_id, steam_id, expires_at");
+  if (nErr) {
+    console.error("nonce lookup failed", nErr.message);
+    return json(req, { ok: false, result: "error" }, 500);
+  }
+  const row = rows?.[0];
+  if (!row || !row.steam_id || new Date(row.expires_at).getTime() < Date.now()) return json(req, { ok: false, result: "expired" });
+  if (row.user_id !== uid) {
+    console.log(`steam ${row.steam_id}: confirm by ${uid} refused, sign-in was started by ${row.user_id}`);
+    return json(req, { ok: false, result: "wrong_account" });
+  }
+  const steamId: string = row.steam_id;
 
   // Who holds this Steam ID now?
   const { data: holders, error: hErr } = await sb
@@ -150,45 +201,42 @@ async function finish(req: Request): Promise<Response> {
     .eq("steam_id", steamId);
   if (hErr) {
     console.error("holder lookup failed", hErr.message);
-    return backToSite("error");
+    return json(req, { ok: false, result: "error" }, 500);
   }
   for (const h of holders || []) {
-    if (h.id === row.user_id) continue;
+    if (h.id === uid) continue;
     if (h.steam_verified_at) {
-      console.log(`steam ${steamId} already verified on another account; refused for ${row.user_id}`);
-      return backToSite("taken");
+      console.log(`steam ${steamId} already verified on another account; refused for ${uid}`);
+      return json(req, { ok: false, result: "taken" });
     }
     // An unverified (typed-in) claim loses to the real owner.
-    const { error: evErr } = await sb.from("profiles").update({ steam_id: null, steam_verified_at: null }).eq("id", h.id);
+    const { error: evErr } = await sb.from("profiles").update({ steam_id: null, steam_verified_at: null, show_steam: false }).eq("id", h.id);
     if (evErr) {
       console.error("evict failed", evErr.message);
-      return backToSite("error");
+      return json(req, { ok: false, result: "error" }, 500);
     }
-    console.log(`steam ${steamId}: unverified claim removed from ${h.id}, verified by ${row.user_id}`);
+    console.log(`steam ${steamId}: unverified claim removed from ${h.id}, verified by ${uid}`);
   }
 
   const now = new Date().toISOString();
   const { data: updated, error: upErr } = await sb
     .from("profiles")
     .update({ steam_id: steamId, steam_verified_at: now, updated_at: now })
-    .eq("id", row.user_id)
+    .eq("id", uid)
     .select("id");
   if (upErr) {
     console.error("save failed", upErr.message);
-    return backToSite(/duplicate|unique/i.test(upErr.message) ? "taken" : "error");
+    return json(req, { ok: false, result: /duplicate|unique/i.test(upErr.message) ? "taken" : "error" });
   }
   if (!updated?.length) {
-    // no profile row yet (should not happen: the site creates it at sign-in)
-    const { error: insErr } = await sb
-      .from("profiles")
-      .insert({ id: row.user_id, steam_id: steamId, steam_verified_at: now });
+    const { error: insErr } = await sb.from("profiles").insert({ id: uid, steam_id: steamId, steam_verified_at: now });
     if (insErr) {
       console.error("profile insert failed", insErr.message);
-      return backToSite("error");
+      return json(req, { ok: false, result: "error" }, 500);
     }
   }
-  console.log(`steam ${steamId} verified for ${row.user_id}`);
-  return backToSite("linked");
+  console.log(`steam ${steamId} verified for ${uid}`);
+  return json(req, { ok: true, result: "linked" });
 }
 
 Deno.serve(async (req) => {
@@ -197,6 +245,7 @@ Deno.serve(async (req) => {
     if (req.method === "OPTIONS") return new Response(null, { headers: cors(req) });
     if (route === "start" && req.method === "POST") return await start(req);
     if (route === "return" && req.method === "GET") return await finish(req);
+    if (route === "confirm" && req.method === "POST") return await confirm(req);
     return json(req, { ok: false, error: "not_found" }, 404);
   } catch (e) {
     console.error("steam-link error", route, String(e));

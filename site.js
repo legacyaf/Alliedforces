@@ -198,6 +198,7 @@ async function renderAccount(){
     msg.innerHTML = error ? `<p class="msg err">${esc(error.message)}</p>` : `<p class="msg ok">Saved!</p>`;
   };
   if ($("#steam-link")) $("#steam-link").onclick = startSteamLink;
+  if (steamCode) confirmSteamLink();
   if ($("#steam-unlink")) $("#steam-unlink").onclick = unlinkSteam;
 }
 
@@ -219,16 +220,19 @@ const STEAM_RESULTS = {
   cancelled: ["err", "Steam sign-in was cancelled. Nothing changed."],
   expired: ["err", "That link expired. Press Link with Steam again."],
   taken: ["err", "That Steam account is already linked and verified on another AF account. Open a ticket in Discord if it's yours."],
+  wrong_account: ["err", "That Steam sign-in was started from a different AF account, so it wasn't saved. Press Link with Steam here instead."],
+  not_signed_in: ["err", "Sign in with Discord first, then press Link with Steam again."],
   steam_unreachable: ["err", "Couldn't reach Steam to confirm. Please try again in a minute."],
   error: ["err", "Couldn't link your Steam account. Please try again."],
 };
-let steamResult = null;
+let steamResult = null, steamCode = null;
 (function readSteamResult(){
   const q = new URLSearchParams(location.search);
-  const r = q.get("steam");
-  if (!r) return;
-  steamResult = STEAM_RESULTS[r] ? r : "error";
-  q.delete("steam");
+  const r = q.get("steam"), c = q.get("steam_code");
+  if (!r && !c) return;
+  if (r) steamResult = STEAM_RESULTS[r] ? r : "error";
+  if (c && /^[A-Za-z0-9_-]{32,64}$/.test(c)) steamCode = c;
+  q.delete("steam"); q.delete("steam_code");
   const rest = q.toString();
   history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
 })();
@@ -237,6 +241,26 @@ function steamReturnMsg(){
   const [kind, text] = STEAM_RESULTS[steamResult];
   steamResult = null;
   return `<p class="msg ${kind}">${esc(text)}</p>`;
+}
+
+// Back from Steam: the signed-in account confirms the link (it is saved only if
+// this account started the sign-in).
+async function confirmSteamLink(){
+  const code = steamCode;
+  steamCode = null;
+  const msg = $("#steam-msg");
+  let result = "error";
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    if (!session) result = "not_signed_in";
+    else {
+      const r = await fetch(`${CONFIG.steamLink}/confirm`, { method: "POST", headers: { Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
+      const d = await r.json().catch(() => ({}));
+      result = STEAM_RESULTS[d.result] ? d.result : "error";
+    }
+  } catch (_) { result = "error"; }
+  if (result === "linked") { steamResult = "linked"; renderAccount(); return; }
+  if (msg) { const [kind, text] = STEAM_RESULTS[result]; msg.innerHTML = `<p class="msg ${kind}">${esc(text)}</p>`; }
 }
 
 async function startSteamLink(){
@@ -261,6 +285,7 @@ async function startSteamLink(){
 }
 
 async function unlinkSteam(){
+  if (!confirm("Unlink your Steam account? You won't earn or spend AFTokens in game until you link it again.")) return;
   const msg = $("#steam-msg");
   const { error } = await sb.from("profiles").update({ steam_id: null, show_steam: false, updated_at: new Date().toISOString() }).eq("id", user.id);
   if (error) { msg.innerHTML = `<p class="msg err">${esc(error.message)}</p>`; return; }

@@ -22,15 +22,35 @@
 
 alter table public.profiles add column if not exists steam_verified_at timestamptz;
 
+-- steam_id is filled in once Steam has confirmed the sign-in; the link is only
+-- saved when the same website user confirms it from their own signed-in browser.
 create table if not exists public.steam_link_nonces (
   nonce      text primary key,
   user_id    uuid not null references auth.users(id) on delete cascade,
+  steam_id   text,
   created_at timestamptz not null default now(),
   expires_at timestamptz not null default now() + interval '10 minutes'
 );
 create index if not exists steam_link_nonces_user_idx on public.steam_link_nonces (user_id);
 alter table public.steam_link_nonces enable row level security;
 revoke all on public.steam_link_nonces from anon, authenticated;
+
+-- The signed-in user's Discord ID from their Discord login. Website users cannot
+-- read auth.identities themselves, so this small helper runs as the owner.
+create or replace function public._login_discord_id()
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select i.provider_id from auth.identities i
+  where i.user_id = auth.uid() and i.provider = 'discord'
+  order by i.created_at
+  limit 1
+$$;
+revoke all on function public._login_discord_id() from public;
+grant execute on function public._login_discord_id() to anon, authenticated, service_role;
 
 create or replace function public.profiles_guard_ids()
 returns trigger
@@ -46,10 +66,7 @@ begin
     return new;
   end if;
 
-  select i.provider_id into login_discord
-  from auth.identities i
-  where i.user_id = auth.uid() and i.provider = 'discord'
-  limit 1;
+  login_discord := public._login_discord_id();
 
   if tg_op = 'INSERT' then
     new.steam_id := null;
