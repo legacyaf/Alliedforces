@@ -5,6 +5,7 @@ const CONFIG = {
      Leave blank and the Account page says "coming soon". */
   supabaseUrl: "https://kbifstvpqputwqtalyxz.supabase.co",
   discordBridge: "https://kbifstvpqputwqtalyxz.supabase.co/functions/v1/quick-service",  // Discord stats + role sync
+  steamLink: "https://kbifstvpqputwqtalyxz.supabase.co/functions/v1/steam-link",        // verified "Link with Steam"
   supabaseAnonKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtiaWZzdHZwcXB1dHdxdGFseXh6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQwNjU3MTMsImV4cCI6MjEwOTY0MTcxM30.N_4HKBInF7x9srawAkJkW8uEMPZddsCSJ1lQqKxcfBg", // anon public key (safe to be public)
 
   discord: "https://discord.gg/W87ypFyNrp",
@@ -160,9 +161,9 @@ async function renderAccount(){
       ${error ? `<p class="msg err">Couldn't load your profile: ${esc(error.message)}</p>` : ""}
       <form id="pform">
         <div class="field">
-          <label for="steam">Steam64 ID</label>
-          <input id="steam" inputmode="numeric" maxlength="17" placeholder="7656119xxxxxxxxxx" value="${esc(p?.steam_id)}">
-          <small>17 digits starting with 7656119. Find it on your Steam profile page or at steamid.io.</small>
+          <label>Steam account</label>
+          ${steamLinkBox(p)}
+          <div id="steam-msg">${steamReturnMsg()}</div>
         </div>
         <div class="field">
           <label for="ign">In-game name</label>
@@ -191,18 +192,86 @@ async function renderAccount(){
   $("#signout").onclick = async () => { await sb.auth.signOut(); };
   $("#pform").onsubmit = async e => {
     e.preventDefault();
-    const steam = $("#steam").value.trim(), ign = $("#ign").value.trim();
+    const ign = $("#ign").value.trim();
     const msg = $("#acct-msg");
-    if (steam && !/^7656119\d{10}$/.test(steam)) { msg.innerHTML = `<p class="msg err">That doesn't look like a Steam64 ID (17 digits starting with 7656119).</p>`; return; }
-    const { error } = await sb.from("profiles").update({ steam_id: steam || null, ingame_name: ign || null, updated_at: new Date().toISOString() }).eq("id", user.id);
+    const { error } = await sb.from("profiles").update({ ingame_name: ign || null, updated_at: new Date().toISOString() }).eq("id", user.id);
     msg.innerHTML = error ? `<p class="msg err">${esc(error.message)}</p>` : `<p class="msg ok">Saved!</p>`;
   };
+  if ($("#steam-link")) $("#steam-link").onclick = startSteamLink;
+  if ($("#steam-unlink")) $("#steam-unlink").onclick = unlinkSteam;
+}
+
+/* ===== LINK WITH STEAM =====
+   The game servers pay AFTokens to the account whose Steam ID matches the player,
+   so the ID is only saved after Steam confirms the player owns it (steam-link function). */
+function steamLinkBox(p){
+  const sid = p?.steam_id;
+  const btn = `<button class="btn" type="button" id="steam-link">${sid ? "Re-link with Steam" : "Link with Steam"}</button>`;
+  if (!sid) return `<div class="row">${btn}</div><small>Sign in on Steam's own page to prove the account is yours. Needed to earn and spend AFTokens in game.</small>`;
+  const tag = p.steam_verified_at ? `<span class="tag ok">Verified</span>` : `<span class="tag">Not verified</span>`;
+  return `<p style="margin:0 0 8px"><a href="https://steamcommunity.com/profiles/${esc(sid)}" target="_blank" rel="noopener nofollow">${esc(sid)}</a> ${tag}</p>
+    <div class="row">${btn}<button class="btn ghost" type="button" id="steam-unlink">Unlink</button></div>
+    ${p.steam_verified_at ? "" : `<small>This ID was typed in by hand. Please link with Steam once to confirm it's yours.</small>`}`;
+}
+
+const STEAM_RESULTS = {
+  linked: ["ok", "Steam account linked and verified."],
+  cancelled: ["err", "Steam sign-in was cancelled. Nothing changed."],
+  expired: ["err", "That link expired. Press Link with Steam again."],
+  taken: ["err", "That Steam account is already linked and verified on another AF account. Open a ticket in Discord if it's yours."],
+  steam_unreachable: ["err", "Couldn't reach Steam to confirm. Please try again in a minute."],
+  error: ["err", "Couldn't link your Steam account. Please try again."],
+};
+let steamResult = null;
+(function readSteamResult(){
+  const q = new URLSearchParams(location.search);
+  const r = q.get("steam");
+  if (!r) return;
+  steamResult = STEAM_RESULTS[r] ? r : "error";
+  q.delete("steam");
+  const rest = q.toString();
+  history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
+})();
+function steamReturnMsg(){
+  if (!steamResult) return "";
+  const [kind, text] = STEAM_RESULTS[steamResult];
+  steamResult = null;
+  return `<p class="msg ${kind}">${esc(text)}</p>`;
+}
+
+async function startSteamLink(){
+  const msg = $("#steam-msg");
+  const btn = $("#steam-link");
+  btn.disabled = true;
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    if (!session) { msg.innerHTML = `<p class="msg err">Sign in first.</p>`; return; }
+    const r = await fetch(`${CONFIG.steamLink}/start`, { method: "POST", headers: { Authorization: `Bearer ${session.access_token}` } });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok || typeof d.url !== "string" || !d.url.startsWith("https://steamcommunity.com/openid/login?")) {
+      msg.innerHTML = `<p class="msg err">Couldn't start the Steam sign-in. Please try again.</p>`;
+      return;
+    }
+    location.assign(d.url);
+  } catch (_) {
+    msg.innerHTML = `<p class="msg err">Couldn't start the Steam sign-in. Please try again.</p>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function unlinkSteam(){
+  const msg = $("#steam-msg");
+  const { error } = await sb.from("profiles").update({ steam_id: null, show_steam: false, updated_at: new Date().toISOString() }).eq("id", user.id);
+  if (error) { msg.innerHTML = `<p class="msg err">${esc(error.message)}</p>`; return; }
+  renderAccount();
 }
 
 async function syncProfile(){
   const m = meta(user);
+  // discord_id is filled in by the database from the Discord login (profiles_guard_ids)
   await sb.from("profiles").upsert({
-    id: user.id, discord_id: myDiscordIds().find(x => /^\d{15,21}$/.test(x)) || m.provider_id || null, discord_username: dName(user),
+    id: user.id, discord_username: dName(user),
     avatar_url: m.avatar_url || null, updated_at: new Date().toISOString()
   });
 }
@@ -3149,7 +3218,7 @@ function profileEditorHTML(p){
           <div class="field"><label for="pe-tw">Twitch</label><input id="pe-tw" maxlength="25" placeholder="channel name" value="${v("twitch")}"></div>
           <div class="field"><label for="pe-yt">YouTube</label><input id="pe-yt" maxlength="31" placeholder="@handle" value="${v("youtube")}"></div>
         </div>
-        <label class="pe-check"><input type="checkbox" id="pe-steam"${p?.show_steam ? " checked" : ""}${p?.steam_id ? "" : " disabled"}> Show a link to my Steam profile${p?.steam_id ? "" : ` <span class="muted">(add your Steam64 ID above first)</span>`}</label>
+        <label class="pe-check"><input type="checkbox" id="pe-steam"${p?.show_steam ? " checked" : ""}${p?.steam_id ? "" : " disabled"}> Show a link to my Steam profile${p?.steam_id ? "" : ` <span class="muted">(link your Steam account above first)</span>`}</label>
         <div class="row" style="margin-top:16px"><button class="btn" type="submit" id="pe-save">Save profile</button><button class="btn ghost" type="button" id="pe-view">View my card</button></div>
         <div id="pe-msg"></div>
       </form>
