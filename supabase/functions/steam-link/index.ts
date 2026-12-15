@@ -9,7 +9,8 @@
 //        -> { url }  the Steam sign-in page to send the browser to
 //   GET  /steam-link/return   Steam sends the browser back here; the function
 //        checks the answer with Steam and remembers the Steam ID against the
-//        one-time code, then sends the browser to <SITE_URL>?steam_code=<code>#account
+//        sign-in, makes a NEW random confirm code (only this browser ever sees
+//        it), then sends the browser to <SITE_URL>?steam_code=<code>#account
 //        (or ?steam=<problem>#account).
 //   POST /steam-link/confirm  (Authorization: Bearer ..., body { code })
 //        the signed-in site confirms; the ID is saved only if the token's user
@@ -63,6 +64,11 @@ const backToSite = (result: string) =>
 function returnUrl(nonce: string): string {
   const base = Deno.env.get("SUPABASE_URL")!.replace(/\/+$/, "");
   return `${base}/functions/v1/steam-link/return?nonce=${nonce}`;
+}
+
+async function sha256(text: string): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function newNonce(): string {
@@ -131,6 +137,10 @@ async function finish(req: Request): Promise<Response> {
   const claimed = q.get("openid.claimed_id") || "";
   const m = CLAIMED_ID.exec(claimed);
   if (!m || q.get("openid.identity") !== claimed) { await drop(); return backToSite("error"); }
+  const signed = new Set((q.get("openid.signed") || "").split(","));
+  for (const f of ["op_endpoint", "claimed_id", "identity", "return_to", "response_nonce", "assoc_handle"]) {
+    if (!signed.has(f)) { await drop(); return backToSite("error"); }
+  }
   const steamId = m[1];
 
   // Ask Steam to confirm the answer really came from Steam.
@@ -154,18 +164,21 @@ async function finish(req: Request): Promise<Response> {
   }
   if (!valid) { await drop(); return backToSite("error"); }
 
-  // Remember the confirmed Steam ID; only one Steam answer per code. The site
-  // must now confirm it from the signed-in account within 10 minutes.
+  // Remember the confirmed Steam ID against a NEW code that only this browser
+  // gets (the start nonce is known to whoever pressed Link, which may not be
+  // the person who signed in on Steam). The signed-in site must confirm it
+  // within 10 minutes, from the account that started the sign-in.
+  const confirmCode = newNonce();
   const { data: marked, error: mErr } = await sb
     .from("steam_link_nonces")
-    .update({ steam_id: steamId, expires_at: new Date(Date.now() + 10 * 60_000).toISOString() })
+    .update({ steam_id: steamId, confirm_hash: await sha256(confirmCode), expires_at: new Date(Date.now() + 10 * 60_000).toISOString() })
     .eq("nonce", nonce)
     .is("steam_id", null)
     .select("nonce");
   if (mErr || !marked?.length) return backToSite(mErr ? "error" : "expired");
   return new Response(null, {
     status: 303,
-    headers: { Location: `${SITE_URL}?steam_code=${encodeURIComponent(nonce)}#account`, "Cache-Control": "no-store" },
+    headers: { Location: `${SITE_URL}?steam_code=${encodeURIComponent(confirmCode)}#account`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
   });
 }
 
@@ -180,7 +193,7 @@ async function confirm(req: Request): Promise<Response> {
   const { data: rows, error: nErr } = await sb
     .from("steam_link_nonces")
     .delete()
-    .eq("nonce", code)
+    .eq("confirm_hash", await sha256(code))
     .select("user_id, steam_id, expires_at");
   if (nErr) {
     console.error("nonce lookup failed", nErr.message);

@@ -145,6 +145,7 @@ async function renderAccount(){
         <p class="muted" style="font-size:.88rem;margin:14px 0 0">By signing in you agree to our <a href="#terms">Terms</a> and <a href="#privacy">Privacy Policy</a>.</p>
       </div>`;
     $("#signin").onclick = signIn;
+    if (steamCode) $("#acct-msg").innerHTML = `<p class="msg ok">Steam confirmed your account. Sign in with Discord to finish linking it.</p>`;
     return;
   }
   box.innerHTML = `<h2>Your AF account</h2><div class="card"><p class="muted" style="margin:0">Loading your profile…</p></div>`;
@@ -229,9 +230,14 @@ let steamResult = null, steamCode = null;
 (function readSteamResult(){
   const q = new URLSearchParams(location.search);
   const r = q.get("steam"), c = q.get("steam_code");
+  // kept for this tab only, so a Discord sign-in in between doesn't lose it
+  try { if (!c) steamCode = sessionStorage.getItem("af_steam_code"); sessionStorage.removeItem("af_steam_code"); } catch (_) {}
   if (!r && !c) return;
-  if (r) steamResult = STEAM_RESULTS[r] ? r : "error";
-  if (c && /^[A-Za-z0-9_-]{32,64}$/.test(c)) steamCode = c;
+  if (r) steamResult = Object.hasOwn(STEAM_RESULTS, r) ? r : "error";
+  if (c && /^[A-Za-z0-9_-]{32,64}$/.test(c)) {
+    steamCode = c;
+    try { sessionStorage.setItem("af_steam_code", c); } catch (_) {}
+  }
   q.delete("steam"); q.delete("steam_code");
   const rest = q.toString();
   history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
@@ -248,6 +254,7 @@ function steamReturnMsg(){
 async function confirmSteamLink(){
   const code = steamCode;
   steamCode = null;
+  try { sessionStorage.removeItem("af_steam_code"); } catch (_) {}
   const msg = $("#steam-msg");
   let result = "error";
   try {
@@ -256,7 +263,7 @@ async function confirmSteamLink(){
     else {
       const r = await fetch(`${CONFIG.steamLink}/confirm`, { method: "POST", headers: { Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
       const d = await r.json().catch(() => ({}));
-      result = STEAM_RESULTS[d.result] ? d.result : "error";
+      result = Object.hasOwn(STEAM_RESULTS, d.result) ? d.result : "error";
     }
   } catch (_) { result = "error"; }
   if (result === "linked") { steamResult = "linked"; renderAccount(); return; }

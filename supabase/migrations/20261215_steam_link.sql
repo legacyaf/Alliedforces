@@ -28,6 +28,7 @@ create table if not exists public.steam_link_nonces (
   nonce      text primary key,
   user_id    uuid not null references auth.users(id) on delete cascade,
   steam_id   text,
+  confirm_hash text unique,   -- SHA-256 of the code the site confirms with (made after Steam answers)
   created_at timestamptz not null default now(),
   expires_at timestamptz not null default now() + interval '10 minutes'
 );
