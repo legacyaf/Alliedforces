@@ -231,7 +231,8 @@ let steamResult = null, steamCode = null;
   const q = new URLSearchParams(location.search);
   const r = q.get("steam"), c = q.get("steam_code");
   // kept for this tab only, so a Discord sign-in in between doesn't lose it
-  try { if (!c) steamCode = sessionStorage.getItem("af_steam_code"); sessionStorage.removeItem("af_steam_code"); } catch (_) {}
+  // (removed only once confirmSteamLink uses it)
+  try { if (!c) steamCode = sessionStorage.getItem("af_steam_code"); } catch (_) {}
   if (!r && !c) return;
   if (r) steamResult = Object.hasOwn(STEAM_RESULTS, r) ? r : "error";
   if (c && /^[A-Za-z0-9_-]{32,64}$/.test(c)) {
